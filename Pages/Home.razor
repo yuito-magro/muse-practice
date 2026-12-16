@@ -1,4 +1,5 @@
 @page "/"
+@using System.Globalization
 @inject DeadlineStore Store
 
 <PageTitle>生活期限ボード</PageTitle>
@@ -9,8 +10,23 @@
     <p>支払い、ポイント期限、予約、在庫切れ予定を、期限が近い順にまとめて確認できます。</p>
 </section>
 
+@if (OverdueCount > 0)
+{
+    <section class="alert-banner overdue-banner" role="alert">
+        <strong>期限切れが @OverdueCount 件あります</strong>
+        <span>一番古いものは「@OldestOverdueTitle」。先に片付けましょう。</span>
+    </section>
+}
+else if (DueWithin3DaysCount > 0)
+{
+    <section class="alert-banner soon-banner" role="status">
+        <strong>3日以内に期限が来るものが @DueWithin3DaysCount 件あります</strong>
+        <span>近い順に一覧の上へ並んでいます。</span>
+    </section>
+}
+
 <section class="summary" aria-label="概要">
-    <article>
+    <article class="@(OverdueCount > 0 ? "summary-alert" : string.Empty)">
         <span>期限切れ</span>
         <strong>@OverdueCount 件</strong>
     </article>
@@ -25,12 +41,29 @@
 </section>
 
 <section class="panel">
+    <h2>月ごとの支払い予定</h2>
+    <p class="panel-note">今月から6か月分。繰り返しの支払いは、次回以降も同じ金額で見込んでいます。</p>
+    <div class="chart" aria-label="月ごとの支払い予定グラフ">
+        @foreach (var month in MonthlyTotals)
+        {
+            <div class="chart-row">
+                <span class="chart-label">@month.Label</span>
+                <div class="chart-track">
+                    <div class="chart-bar" style="width:@month.Percent.ToString("0", CultureInfo.InvariantCulture)%"></div>
+                </div>
+                <span class="chart-amount">@month.Amount.ToString("N0") 円</span>
+            </div>
+        }
+    </div>
+</section>
+
+<section class="panel">
     <h2>@(editingId is null ? "期限を追加" : "期限を編集")</h2>
 
     <div class="form-grid">
         <label>
-            名前
-            <input @bind="form.Title" placeholder="例：楽天カード支払い" />
+            名前（必須）
+            <input @bind="form.Title" maxlength="80" placeholder="例：楽天カード支払い" />
         </label>
 
         <label>
@@ -50,23 +83,33 @@
 
         <label>
             金額（任意）
-            <input type="number" min="0" step="1" @bind="form.Amount" placeholder="例：67237" />
+            <input type="number" min="0" max="100000000" step="1" @bind="form.Amount" placeholder="例：67237" />
+        </label>
+
+        <label>
+            繰り返し
+            <select @bind="form.RepeatCycle">
+                <option value="@DeadlineItem.RepeatNone">なし</option>
+                <option value="@DeadlineItem.RepeatWeekly">毎週</option>
+                <option value="@DeadlineItem.RepeatMonthlyCycle">毎月</option>
+                <option value="@DeadlineItem.RepeatYearly">毎年</option>
+            </select>
         </label>
 
         <label class="wide">
             メモ
-            <input @bind="form.Memo" placeholder="例：変更期限は23日まで" />
-        </label>
-
-        <label class="check">
-            <input type="checkbox" @bind="form.RepeatMonthly" />
-            毎月繰り返す
+            <input @bind="form.Memo" maxlength="200" placeholder="例：変更期限は23日まで" />
         </label>
     </div>
 
-    @if (!string.IsNullOrWhiteSpace(errorMessage))
+    @if (validationErrors.Count > 0)
     {
-        <p class="error">@errorMessage</p>
+        <ul class="error-list" role="alert">
+            @foreach (var message in validationErrors)
+            {
+                <li>@message</li>
+            }
+        </ul>
     }
 
     <div class="actions">
@@ -96,6 +139,13 @@
         </select>
     </div>
 
+    <div class="legend" aria-label="分類の色">
+        @foreach (var category in Categories)
+        {
+            <span class="badge @CategoryClass(category)">@category</span>
+        }
+    </div>
+
     @if (!FilteredItems.Any())
     {
         <p class="empty">@(items.Any() ? "条件に合う期限がありません。検索や絞り込みを変えてみてください。" : "まだ登録がありません。まずはカード支払いやポイント期限を1件入れてみましょう。")</p>
@@ -109,10 +159,18 @@
                     <div class="item-main">
                         <div class="item-title-row">
                             <h3>@item.Title</h3>
-                            <span class="badge">@item.Category</span>
-                            @if (item.RepeatMonthly)
+                            <span class="badge @CategoryClass(item.Category)">@item.Category</span>
+                            @if (item.HasRepeat)
                             {
-                                <span class="badge muted">毎月</span>
+                                <span class="badge muted">@item.RepeatLabel</span>
+                            }
+                            @if (!item.IsDone && item.DueDate < Today)
+                            {
+                                <span class="badge badge-overdue">期限切れ</span>
+                            }
+                            else if (!item.IsDone && item.DueDate <= Today.AddDays(3))
+                            {
+                                <span class="badge badge-soon">@RemainingText(item)</span>
                             }
                         </div>
                         <p class="due">@item.DueDate.ToString("yyyy/MM/dd")・@RemainingText(item)</p>
@@ -137,8 +195,40 @@
     }
 </section>
 
+<section class="panel">
+    <h2>データの持ち出し・取り込み</h2>
+    <p class="panel-note">
+        データはこのブラウザの中だけに保存されています。別のスマホやPCへ移すときは、
+        エクスポートしたJSONファイルを、移したい端末でインポートしてください。
+    </p>
+
+    <div class="actions">
+        <button @onclick="ExportAsync">エクスポート（JSONを保存）</button>
+    </div>
+
+    <div class="import-box">
+        <label>
+            インポートの方法
+            <select @bind="importMode">
+                <option value="append">今のデータに追加する</option>
+                <option value="replace">今のデータを置き換える</option>
+            </select>
+        </label>
+        <label>
+            JSONファイルを選ぶ
+            <InputFile OnChange="ImportAsync" accept=".json,application/json" />
+        </label>
+    </div>
+
+    @if (!string.IsNullOrWhiteSpace(dataMessage))
+    {
+        <p class="@(dataMessageIsError ? "error" : "success")" role="status">@dataMessage</p>
+    }
+</section>
+
 @code {
     private static readonly string[] Categories = ["支払い", "ポイント", "予約", "在庫", "サブスク", "その他"];
+    private const long MaxImportFileBytes = 1_048_576;
 
     private readonly List<DeadlineItem> items = [];
     private DeadlineItem form = NewForm();
@@ -146,7 +236,10 @@
     private string selectedCategory = string.Empty;
     private string searchText = string.Empty;
     private bool hideDone;
-    private string errorMessage = string.Empty;
+    private List<string> validationErrors = [];
+    private string importMode = "append";
+    private string dataMessage = string.Empty;
+    private bool dataMessageIsError;
 
     private DateOnly Today => DateOnly.FromDateTime(DateTime.Today);
 
@@ -162,15 +255,80 @@
 
     private int OverdueCount => items.Count(item => !item.IsDone && item.DueDate < Today);
 
+    private int DueWithin3DaysCount => items.Count(item =>
+        !item.IsDone && item.DueDate >= Today && item.DueDate <= Today.AddDays(3));
+
     private int DueSoonCount => items.Count(item =>
         !item.IsDone && item.DueDate >= Today && item.DueDate <= Today.AddDays(7));
 
-    private decimal MonthlyAmount => items
-        .Where(item => !item.IsDone
-            && item.Amount is not null
-            && item.DueDate.Year == Today.Year
-            && item.DueDate.Month == Today.Month)
-        .Sum(item => item.Amount!.Value);
+    private string OldestOverdueTitle => items
+        .Where(item => !item.IsDone && item.DueDate < Today)
+        .OrderBy(item => item.DueDate)
+        .Select(item => item.Title)
+        .FirstOrDefault() ?? string.Empty;
+
+    private decimal MonthlyAmount => MonthlyTotals.Count > 0 ? MonthlyTotals[0].Amount : 0;
+
+    /// <summary>
+    /// 今月から6か月分の支払い予定。繰り返し項目は次回以降も同じ金額で見込む。
+    /// 期限切れのまま残っている分は今月に含める。
+    /// </summary>
+    private List<MonthTotal> MonthlyTotals
+    {
+        get
+        {
+            var firstMonth = new DateOnly(Today.Year, Today.Month, 1);
+            var totals = new decimal[6];
+
+            foreach (var item in items.Where(item => !item.IsDone && item.Amount is not null))
+            {
+                var date = item.DueDate;
+                var guard = 0;
+                var countedOverdue = false;
+                while (guard < 500)
+                {
+                    guard++;
+                    var monthIndex = (date.Year - firstMonth.Year) * 12 + (date.Month - firstMonth.Month);
+                    if (monthIndex >= totals.Length)
+                    {
+                        break;
+                    }
+
+                    if (monthIndex < 0)
+                    {
+                        // 期限切れ・過去の分は、今月分として1回だけ数える
+                        if (!countedOverdue)
+                        {
+                            totals[0] += item.Amount!.Value;
+                            countedOverdue = true;
+                        }
+                    }
+                    else
+                    {
+                        totals[monthIndex] += item.Amount!.Value;
+                    }
+
+                    if (!item.HasRepeat)
+                    {
+                        break;
+                    }
+
+                    date = item.AddOneCycle(date);
+                }
+            }
+
+            var max = totals.Length > 0 ? totals.Max() : 0;
+            var result = new List<MonthTotal>();
+            for (var i = 0; i < totals.Length; i++)
+            {
+                var month = firstMonth.AddMonths(i);
+                var percent = max > 0 ? (double)(totals[i] / max * 100m) : 0;
+                result.Add(new MonthTotal($"{month.Year}/{month.Month}", totals[i], percent));
+            }
+
+            return result;
+        }
+    }
 
     protected override async Task OnInitializedAsync()
     {
@@ -179,13 +337,11 @@
 
     private async Task SaveItemAsync()
     {
-        if (string.IsNullOrWhiteSpace(form.Title))
+        validationErrors = Validate(form);
+        if (validationErrors.Count > 0)
         {
-            errorMessage = "名前を入力してください。";
             return;
         }
-
-        errorMessage = string.Empty;
 
         if (editingId is null)
         {
@@ -205,25 +361,66 @@
         await PersistAsync();
     }
 
+    private List<string> Validate(DeadlineItem target)
+    {
+        var errors = new List<string>();
+
+        if (string.IsNullOrWhiteSpace(target.Title))
+        {
+            errors.Add("名前を入力してください。");
+        }
+        else if (target.Title.Trim().Length > 80)
+        {
+            errors.Add("名前は80文字以内にしてください。");
+        }
+
+        if (!Categories.Contains(target.Category))
+        {
+            errors.Add("分類を選んでください。");
+        }
+
+        if (target.DueDate.Year is < 2000 or > 2100)
+        {
+            errors.Add("期限の日付を確認してください。");
+        }
+
+        if (target.Amount is < 0)
+        {
+            errors.Add("金額は0円以上にしてください。");
+        }
+        else if (target.Amount is > 100_000_000)
+        {
+            errors.Add("金額が大きすぎます。入力を確認してください。");
+        }
+
+        if ((target.Memo ?? string.Empty).Trim().Length > 200)
+        {
+            errors.Add("メモは200文字以内にしてください。");
+        }
+
+        return errors;
+    }
+
     private void StartEdit(DeadlineItem item)
     {
         editingId = item.Id;
         form = Clone(item);
-        errorMessage = string.Empty;
+        validationErrors = [];
     }
 
     private void CancelEdit()
     {
         editingId = null;
         form = NewForm();
-        errorMessage = string.Empty;
+        validationErrors = [];
     }
 
     private async Task ToggleDoneAsync(DeadlineItem item)
     {
-        if (!item.IsDone && item.RepeatMonthly)
+        if (!item.IsDone && item.HasRepeat)
         {
-            item.DueDate = item.DueDate.AddMonths(1);
+            // 繰り返し項目は完了にせず、次回の期限へ進める
+            item.DueDate = item.NextDueDate(Today);
             item.IsDone = false;
         }
         else
@@ -249,11 +446,11 @@
     {
         if (items.Any(item => item.Title == "楽天カード支払い"))
         {
-            errorMessage = "サンプルはすでに入っています。";
+            validationErrors = ["サンプルはすでに入っています。"];
             return;
         }
 
-        errorMessage = string.Empty;
+        validationErrors = [];
         items.AddRange(
         [
             new DeadlineItem
@@ -263,7 +460,7 @@
                 DueDate = Today.AddDays(13),
                 Amount = 67237,
                 Memo = "支払金額の変更期限も確認する",
-                RepeatMonthly = true
+                RepeatCycle = DeadlineItem.RepeatMonthlyCycle
             },
             new DeadlineItem
             {
@@ -271,23 +468,92 @@
                 Category = "支払い",
                 DueDate = Today.AddDays(5),
                 Memo = "請求額と支払日を確認する",
-                RepeatMonthly = true
+                RepeatCycle = DeadlineItem.RepeatMonthlyCycle
             },
             new DeadlineItem
             {
                 Title = "水の在庫確認",
                 Category = "在庫",
                 DueDate = Today.AddDays(3),
-                Memo = "残りが少なければAmazonで補充する"
+                Memo = "残りが少なければAmazonで補充する",
+                RepeatCycle = DeadlineItem.RepeatWeekly
             },
             new DeadlineItem
             {
                 Title = "楽天ポイント期限",
                 Category = "ポイント",
                 DueDate = Today.AddDays(20),
-                Memo = "期限前に使い切る"
+                Memo = "期限前に使い切る",
+                RepeatCycle = DeadlineItem.RepeatNone
             }
         ]);
+
+        await PersistAsync();
+    }
+
+    private async Task ExportAsync()
+    {
+        await Store.ExportAsync(items);
+        dataMessage = $"{items.Count}件をJSONファイルに保存しました。";
+        dataMessageIsError = false;
+    }
+
+    private async Task ImportAsync(InputFileChangeEventArgs e)
+    {
+        dataMessage = string.Empty;
+        dataMessageIsError = false;
+
+        string json;
+        try
+        {
+            await using var stream = e.File.OpenReadStream(MaxImportFileBytes);
+            using var reader = new StreamReader(stream);
+            json = await reader.ReadToEndAsync();
+        }
+        catch (Exception ex) when (ex is IOException or InvalidOperationException)
+        {
+            dataMessage = "ファイルを読めませんでした。1MB以下のJSONファイルを選んでください。";
+            dataMessageIsError = true;
+            return;
+        }
+
+        var result = Store.ParseImport(json);
+        if (result.Error is not null)
+        {
+            dataMessage = result.Error;
+            dataMessageIsError = true;
+            return;
+        }
+
+        if (importMode == "replace")
+        {
+            items.Clear();
+            items.AddRange(result.Items);
+            CancelEdit();
+            dataMessage = $"{result.Items.Count}件で置き換えました。";
+        }
+        else
+        {
+            // 追加モードでは、同じIdが既にあっても上書きせず別項目として入れる
+            var existingIds = items.Select(item => item.Id).ToHashSet();
+            foreach (var imported in result.Items)
+            {
+                if (existingIds.Contains(imported.Id))
+                {
+                    imported.Id = Guid.NewGuid();
+                }
+
+                existingIds.Add(imported.Id);
+                items.Add(imported);
+            }
+
+            dataMessage = $"{result.Items.Count}件を追加しました。";
+        }
+
+        if (result.Skipped > 0)
+        {
+            dataMessage += $"（取り込めない{result.Skipped}件は除外しました）";
+        }
 
         await PersistAsync();
     }
@@ -328,10 +594,21 @@
         };
     }
 
+    private static string CategoryClass(string category) => category switch
+    {
+        "支払い" => "cat-payment",
+        "ポイント" => "cat-point",
+        "予約" => "cat-reservation",
+        "在庫" => "cat-stock",
+        "サブスク" => "cat-subscription",
+        _ => "cat-other"
+    };
+
     private static DeadlineItem NewForm() => new()
     {
         Category = "支払い",
-        DueDate = DateOnly.FromDateTime(DateTime.Today)
+        DueDate = DateOnly.FromDateTime(DateTime.Today),
+        RepeatCycle = DeadlineItem.RepeatNone
     };
 
     private static DeadlineItem Clone(DeadlineItem source)
@@ -344,12 +621,15 @@
 
     private static void Copy(DeadlineItem source, DeadlineItem target)
     {
-        target.Title = source.Title.Trim();
+        target.Title = (source.Title ?? string.Empty).Trim();
         target.Category = source.Category;
         target.DueDate = source.DueDate;
         target.Amount = source.Amount;
-        target.Memo = source.Memo.Trim();
+        target.Memo = (source.Memo ?? string.Empty).Trim();
         target.IsDone = source.IsDone;
-        target.RepeatMonthly = source.RepeatMonthly;
+        target.RepeatCycle = source.EffectiveRepeatCycle;
+        target.RepeatMonthly = target.RepeatCycle == DeadlineItem.RepeatMonthlyCycle;
     }
+
+    private sealed record MonthTotal(string Label, decimal Amount, double Percent);
 }
